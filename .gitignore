@@ -1,0 +1,9 @@
+# Output log & summary hasil tes
+*.log
+summary.json
+*.pdf
+
+# Daftar URL target & file environment lokal
+url-idn.env
+url.env1
+*.local.env
