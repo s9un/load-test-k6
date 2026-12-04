@@ -25,11 +25,13 @@ add_sim_args() {
   local def_ua="${1:-default}"
   local def_utm="${2:-false}"
   local def_bypass="${3:-false}"
-  local ua utm bypass
+  local def_rsc="${4:-false}"
+  local ua utm bypass rsc
   ua=$(read_default "UA_MODE (default/desktop/mobile/mix)" "$def_ua")
   utm=$(read_default "SIMULATE_UTM (true/false)" "$def_utm")
   bypass=$(read_default "BYPASS_CACHE (true/false)" "$def_bypass")
-  ARGS+=(-e "UA_MODE=$ua" -e "SIMULATE_UTM=$utm" -e "BYPASS_CACHE=$bypass")
+  rsc=$(read_default "SIMULATE_RSC (true/false - Next.js App Router)" "$def_rsc")
+  ARGS+=(-e "UA_MODE=$ua" -e "SIMULATE_UTM=$utm" -e "BYPASS_CACHE=$bypass" -e "SIMULATE_RSC=$rsc")
 }
 
 while true; do
@@ -87,9 +89,10 @@ while true; do
     4)
       file=$(read_default "URL_FILE" "./url.env")
       iter=$(read_default "ITERATIONS" "1")
+      shared=$(read_default "SHARED_VUS (0 = 1 VU per URL, >0 = worker pool shared-iterations)" "0")
       delay=$(read_default "DELAY antar VU (misal 0s atau 1s)" "0s")
       to=$(read_default "TIMEOUT" "60s")
-      ARGS+=(-e "MODE=multi" -e "URL_FILE=$file" -e "ITERATIONS=$iter" -e "DELAY=$delay" -e "TIMEOUT=$to")
+      ARGS+=(-e "MODE=multi" -e "URL_FILE=$file" -e "ITERATIONS=$iter" -e "SHARED_VUS=$shared" -e "DELAY=$delay" -e "TIMEOUT=$to")
       add_sim_args
       ;;
     5)

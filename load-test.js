@@ -1,6 +1,7 @@
 import http from 'k6/http';
 import { check, sleep } from 'k6';
 import { Counter } from 'k6/metrics';
+import exec from 'k6/execution';
 
 const URL_FILE = __ENV.URL_FILE || '';
 const TARGET_URL = __ENV.TARGET_URL || 'http://localhost:3000/health';
@@ -24,7 +25,9 @@ const STAGES_RAW = __ENV.STAGES || '';
 const BODY = __ENV.BODY || null;
 const UA_MODE = (__ENV.UA_MODE || 'default').toLowerCase(); // 'default' | 'desktop' | 'mobile' | 'mix'
 const SIMULATE_UTM = (__ENV.SIMULATE_UTM || 'false').toLowerCase() === 'true';
+const SIMULATE_RSC = (__ENV.SIMULATE_RSC || 'false').toLowerCase() === 'true';
 const BYPASS_CACHE = (__ENV.BYPASS_CACHE || 'false').toLowerCase() === 'true';
+const SHARED_VUS = Number(__ENV.SHARED_VUS || 0);
 
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
@@ -40,7 +43,7 @@ if (__ENV.HEADERS) {
   }
 }
 
-const isMultiUrl = Boolean(URL_FILE) || RAW_MODE === 'multi';
+const isMultiUrl = Boolean(URL_FILE) || RAW_MODE === 'multi' || RAW_MODE === 'multi-shared';
 const effectiveUrlFile = URL_FILE || './url.env';
 
 const urls = isMultiUrl
@@ -88,8 +91,11 @@ function parseStages(raw, maxVusFallback) {
 
 const delaySec = parseDurationSec(DELAY_RAW);
 const isRamp = RAW_MODE === 'ramp' || Boolean(STAGES_RAW);
+const isSharedMulti = isMultiUrl && !DURATION && (RAW_MODE === 'multi-shared' || SHARED_VUS > 0);
 const MODE = isRamp
   ? 'ramp'
+  : isSharedMulti
+  ? 'multi-shared'
   : isMultiUrl
   ? DURATION
     ? 'multi-duration'
@@ -98,6 +104,7 @@ const MODE = isRamp
 const effectiveDuration = DURATION || '30s';
 const rampStages = isRamp ? parseStages(STAGES_RAW, MAX_VUS) : [];
 
+const degradedCounter = new Counter('lt_degraded');
 const err403Counter = new Counter('lt_err_403');
 const err429Counter = new Counter('lt_err_429');
 const err4xxOtherCounter = new Counter('lt_err_4xx_other');
@@ -105,12 +112,21 @@ const err500Counter = new Counter('lt_err_500');
 const err502504Counter = new Counter('lt_err_502_504');
 const err5xxOtherCounter = new Counter('lt_err_5xx_other');
 
+const POP_KEYS = ['CGK', 'SIN', 'JED', 'IAD', 'NRT', 'HKG', 'KUL', 'BOM', 'SYD', 'FRA', 'LHR', 'SFO', 'OTHER', 'NONE'];
+const popCounters = {};
+POP_KEYS.forEach((k) => {
+  popCounters[k] = new Counter(`lt_pop_${k.toLowerCase()}`);
+});
+
 const urlMetrics = urls.map((_, idx) => ({
   total: new Counter(`url_${idx}_total`),
   cache: new Counter(`url_${idx}_cache`),
   refresh: new Counter(`url_${idx}_refresh`),
   origin: new Counter(`url_${idx}_origin`),
+  degraded: new Counter(`url_${idx}_degraded`),
   netErr: new Counter(`url_${idx}_net_err`),
+  err403: new Counter(`url_${idx}_err_403`),
+  err429: new Counter(`url_${idx}_err_429`),
   err500: new Counter(`url_${idx}_err_500`),
   err503: new Counter(`url_${idx}_err_503`),
   httpErr: new Counter(`url_${idx}_http_err`),
@@ -126,6 +142,17 @@ if (MODE === 'ramp') {
       startVUs: 0,
       stages: rampStages,
       gracefulRampDown: '10s',
+    },
+  };
+} else if (MODE === 'multi-shared') {
+  const workerVUs = SHARED_VUS > 0 ? SHARED_VUS : VUS;
+  const totalIters = urls.length * ITERATIONS;
+  scenarios = {
+    multi_url_shared: {
+      executor: 'shared-iterations',
+      vus: workerVUs,
+      iterations: totalIters,
+      maxDuration: `${Math.max(600, Math.ceil(totalIters * 5))}s`,
     },
   };
 } else if (MODE === 'multi-duration') {
@@ -207,7 +234,10 @@ function classifyCache(headers) {
 function buildTargetUrl(baseUrl) {
   const params = [];
   if (SIMULATE_UTM) {
-    params.push(`utm_source=breaking_${__VU}_${__ITER}`);
+    const slot = (__VU + __ITER) % 3;
+    if (slot === 0) params.push(`utm_source=breaking_${__VU}_${__ITER}`);
+    else if (slot === 1) params.push(`fbclid=IwAR_${__VU}_${__ITER}`);
+    else params.push(`gclid=Cj0K_${__VU}_${__ITER}`);
   }
   if (BYPASS_CACHE) {
     params.push(`cb=${__VU}_${__ITER}_${Date.now()}`);
@@ -235,15 +265,39 @@ function buildHeaders() {
       uaType = 'mobile';
     }
   }
+  if (SIMULATE_RSC) {
+    h['rsc'] = '1';
+    h['next-router-prefetch'] = '1';
+  }
   return { headers: h, uaType };
 }
 
+function recordPop(headers) {
+  const pop = getHeaderCaseInsensitive(headers, 'x-amz-cf-pop');
+  if (!pop) {
+    popCounters.NONE.add(1);
+    return 'none';
+  }
+  const prefix = pop.slice(0, 3).toUpperCase();
+  if (popCounters[prefix]) {
+    popCounters[prefix].add(1);
+  } else {
+    popCounters.OTHER.add(1);
+  }
+  return pop;
+}
+
 export default function () {
-  if (delaySec > 0 && __ITER === 0) {
+  if (delaySec > 0 && __ITER === 0 && MODE !== 'multi-shared') {
     sleep((__VU - 1) * delaySec);
   }
 
-  const idx = isMultiUrl ? (__VU - 1) % urls.length : 0;
+  const idx =
+    MODE === 'multi-shared'
+      ? exec.scenario.iterationInTest % urls.length
+      : isMultiUrl
+      ? (__VU - 1) % urls.length
+      : 0;
   const reqUrl = buildTargetUrl(urls[idx]);
   const { headers, uaType } = buildHeaders();
 
@@ -256,7 +310,7 @@ export default function () {
     'status 2xx/3xx': (r) => r.status >= 200 && r.status < 400,
   });
 
-  const pop = getHeaderCaseInsensitive(res.headers, 'x-amz-cf-pop') || 'unknown';
+  const pop = recordPop(res.headers);
   urlMetrics[idx].total.add(1, { pop });
   if (uaType === 'desktop') urlMetrics[idx].uaDesktop.add(1);
   else if (uaType === 'mobile') urlMetrics[idx].uaMobile.add(1);
@@ -273,8 +327,10 @@ export default function () {
         urlMetrics[idx].err503.add(1);
         err502504Counter.add(1);
       } else if (res.status === 403) {
+        urlMetrics[idx].err403.add(1);
         err403Counter.add(1);
       } else if (res.status === 429) {
+        urlMetrics[idx].err429.add(1);
         err429Counter.add(1);
       } else if (res.status >= 400 && res.status < 500) {
         err4xxOtherCounter.add(1);
@@ -285,6 +341,10 @@ export default function () {
       }
     }
   } else {
+    if (getHeaderCaseInsensitive(res.headers, 'x-degraded') === '1') {
+      degradedCounter.add(1);
+      urlMetrics[idx].degraded.add(1);
+    }
     const cacheType = classifyCache(res.headers);
     if (cacheType === 'cache') urlMetrics[idx].cache.add(1);
     else if (cacheType === 'refresh') urlMetrics[idx].refresh.add(1);
@@ -386,8 +446,11 @@ export function handleSummary(data) {
     const origin = metricCount(data, `url_${idx}_origin`);
     const netErr = metricCount(data, `url_${idx}_net_err`);
     const httpErr = metricCount(data, `url_${idx}_http_err`);
+    const err403 = metricCount(data, `url_${idx}_err_403`);
+    const err429 = metricCount(data, `url_${idx}_err_429`);
     const err500 = metricCount(data, `url_${idx}_err_500`);
     const err503 = metricCount(data, `url_${idx}_err_503`);
+    const degraded = metricCount(data, `url_${idx}_degraded`);
     const uaDesktop = metricCount(data, `url_${idx}_ua_desktop`);
     const uaMobile = metricCount(data, `url_${idx}_ua_mobile`);
     const failed = netErr + httpErr;
@@ -420,22 +483,25 @@ export function handleSummary(data) {
     if (netErr > 0) errDetail.push(`${netErr} Timeout/Net`);
     if (httpErr > 0) {
       const codeParts = [];
+      if (err403 > 0) codeParts.push(`403: ${err403}x`);
+      if (err429 > 0) codeParts.push(`429: ${err429}x`);
       if (err500 > 0) codeParts.push(`500: ${err500}x`);
       if (err503 > 0) codeParts.push(`503: ${err503}x`);
-      const otherHttp = httpErr - err500 - err503;
+      const otherHttp = httpErr - err403 - err429 - err500 - err503;
       if (otherHttp > 0) codeParts.push(`lain: ${otherHttp}x`);
       errDetail.push(`${httpErr} HTTP [${codeParts.join(', ')}]`);
     }
     const errSuffix = errDetail.length > 0 ? ` (${errDetail.join(', ')})` : '';
-    const vuPerUrl = isMultiUrl ? 1 : totalVUs;
+    const vuPerUrl = MODE === 'multi-shared' ? `shared(${totalVUs})` : isMultiUrl ? 1 : totalVUs;
     const uaInfo =
       uaDesktop > 0 || uaMobile > 0
         ? ` | UA: Desktop ${uaDesktop}x, Mobile ${uaMobile}x`
         : '';
+    const degInfo = degraded > 0 ? ` | Degraded: ${degraded}x` : '';
 
     const entryText = [
       `[${idx + 1}] ${url}`,
-      `    Percobaan: ${total}x | VU: ${vuPerUrl}${uaInfo} | Cache: ${cache}x | RefreshHit: ${refresh}x | Backend: ${origin}x | Gagal: ${failed}x${errSuffix} | Status: ${sourceLabel}`,
+      `    Percobaan: ${total}x | VU: ${vuPerUrl}${uaInfo} | Cache: ${cache}x | RefreshHit: ${refresh}x | Backend: ${origin}x${degInfo} | Gagal: ${failed}x${errSuffix} | Status: ${sourceLabel}`,
     ].join('\n');
 
     if (cache > 0 || refresh > 0 || origin > 0) {
@@ -446,9 +512,18 @@ export function handleSummary(data) {
   });
 
   const now = new Date();
+  const totalDegraded = metricCount(data, 'lt_degraded');
+  const popParts = POP_KEYS.map((k) => {
+    const cnt = metricCount(data, `lt_pop_${k.toLowerCase()}`);
+    return cnt > 0 ? `${k}: ${cnt}x` : null;
+  }).filter(Boolean);
+  const popSummary = popParts.length > 0 ? popParts.join(' | ') : '-';
+
   const modeLabel =
     MODE === 'ramp'
       ? `RAMP-UP (${rampStages.map((s) => `${s.target}:${s.duration}`).join(' -> ')})`
+      : MODE === 'multi-shared'
+      ? `MULTI-SHARED (${SHARED_VUS || VUS} VU -> ${urls.length} URL x ${ITERATIONS}x)`
       : MODE === 'multi-duration'
       ? `MULTI-DURATION (${DURATION})`
       : MODE === 'multi-once'
@@ -481,11 +556,13 @@ export function handleSummary(data) {
   lines.push('====================================================================');
   lines.push(`Waktu Selesai     : ${formatWibDateTime(now)}`);
   lines.push(`Mode              : ${modeLabel} (${METHOD}) | Aktual ${actualDurationSec.toFixed(1)}s`);
-  lines.push(`Simulasi          : UA=${UA_MODE} | SIMULATE_UTM=${SIMULATE_UTM} | BYPASS_CACHE=${BYPASS_CACHE}`);
+  lines.push(`Simulasi          : UA=${UA_MODE} | UTM/Tracking=${SIMULATE_UTM} | RSC=${SIMULATE_RSC} | BYPASS=${BYPASS_CACHE}`);
   lines.push(`Total URL diuji   : ${urls.length}`);
   lines.push(`Total VU dipakai  : ${totalVUs} VU`);
   lines.push(`Total Request     : ${totalReqs} (${rps.toFixed(2)} req/s)`);
   lines.push(`Error Rate        : ${(failRate * 100).toFixed(2)}%`);
+  lines.push(`Degraded (200 OK) : ${totalDegraded}x (header X-Degraded: 1)`);
+  lines.push(`CloudFront POP    : ${popSummary}`);
   lines.push(
     `Ringkasan URL     : ${urlCacheCount} Cache | ${urlRefreshCount} RefreshHit | ${urlOriginCount} Backend | ${urlMixedCount} Campuran/Parsial | ${urlFailedCount} Gagal Total`
   );
@@ -520,15 +597,19 @@ export function handleSummary(data) {
   lines.push('--------------------------------------------------------------------');
   lines.push('Istilah             | Keterangan');
   lines.push('--------------------+-----------------------------------------------');
-  lines.push('Mode                | BRUTE-VUS/RPS, RAMP (bertahap), MULTI-ITERATIONS/DURATION (.env)');
+  lines.push('Mode                | BRUTE-VUS/RPS, RAMP, MULTI-ITERATIONS/DURATION/SHARED (.env)');
+  lines.push('SHARED_VUS          | Jumlah worker VU tetap untuk membagi rata ribuan URL di .env');
   lines.push('DELAY               | Jeda antar-VU saat mulai (misal 1s -> VU 1=0s, VU 2=1s, dst.)');
-  lines.push('Simulasi            | Opsi aktif: UA_MODE, SIMULATE_UTM, dan BYPASS_CACHE');
+  lines.push('Simulasi            | Opsi aktif: UA_MODE, SIMULATE_UTM, SIMULATE_RSC, BYPASS_CACHE');
   lines.push('UA_MODE=default     | Pakai User-Agent bawaan k6 (atau dari HEADERS custom)');
   lines.push('UA_MODE=desktop     | Semua request memakai User-Agent Desktop (Chrome Windows)');
   lines.push('UA_MODE=mobile      | Semua request memakai User-Agent Mobile (Safari iPhone)');
   lines.push('UA_MODE=mix         | Bergantian 50% Desktop & 50% Mobile tiap VU/iterasi');
-  lines.push('SIMULATE_UTM        | Tambah ?utm_source=breaking_... (uji fragmentasi cache)');
+  lines.push('SIMULATE_UTM        | Acak ?utm_source / ?fbclid / ?gclid (uji fragmentasi cache)');
+  lines.push('SIMULATE_RSC        | Tambah header rsc: 1 & next-router-prefetch: 1 (Next.js App Router)');
   lines.push('BYPASS_CACHE        | Tambah ?cb=... unik tiap request (paksa tembus ke backend)');
+  lines.push('Degraded (200 OK)   | Sukses 200 OK tetapi konten parsial (header X-Degraded: 1)');
+  lines.push('CloudFront POP      | Distribusi kode lokasi server edge CloudFront (x-amz-cf-pop)');
   lines.push('VU                  | Virtual User (jumlah pengguna paralel yang aktif)');
   lines.push('req/s (RPS)         | Requests per second (rata-rata request per detik)');
   lines.push('Error Rate          | Persentase request gagal (bukan status HTTP 2xx/3xx)');

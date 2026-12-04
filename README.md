@@ -89,7 +89,7 @@ k6 run -e TARGET_URL="https://www.example.com/" -e VUS=50 -e DURATION="30s" -e B
 | `TARGET_URL` | `http://localhost:3000/health` | URL endpoint target (mode Single URL) |
 | `URL_FILE` | `""` | Path file daftar URL (otomatis mengaktifkan mode Multi URL) |
 | `METHOD` | `GET` | HTTP method (`GET`, `POST`, `PUT`, `DELETE`, dll.) |
-| `MODE` | `vus` | `vus`, `rps`, `multi`, atau `ramp` |
+| `MODE` | `vus` | `vus`, `rps`, `multi`, `multi-shared`, atau `ramp` |
 | `STAGES` | `""` | Tahap ramp-up (`50:20s,150:20s,300:20s,500:20s`) |
 | `DELAY` | `""` | Jeda awal antar-VU (misal `1s` $\rightarrow$ VU 1=0s, VU 2=1s, dst.) |
 | `VUS` | `200` | Jumlah VU (atau `preAllocatedVUs` pada mode `rps`) |
@@ -97,10 +97,12 @@ k6 run -e TARGET_URL="https://www.example.com/" -e VUS=50 -e DURATION="30s" -e B
 | `TARGET_RPS` | `500` | Target request per detik pada mode `rps` |
 | `DURATION` | `30s` (single) / `""` (multi) | Durasi tes (angka saja misal `60` otomatis jadi `60s`) |
 | `ITERATIONS` | `1` | Jumlah iterasi per VU (mode Multi URL tanpa `DURATION`) |
+| `SHARED_VUS` | `0` | Jumlah worker VU pada mode Multi URL (`shared-iterations`) untuk daftar URL besar |
 | `TIMEOUT` | `10s` | Timeout per request (angka saja otomatis jadi detik) |
 | `HEADERS` | `{}` | JSON string untuk custom HTTP headers |
 | `BODY` | `null` | Request body (untuk `POST`/`PUT`/`PATCH`) |
 | `UA_MODE` | `default` | `default`, `desktop`, `mobile`, atau `mix` (50:50 Desktop/Mobile) |
-| `SIMULATE_UTM` | `false` | `true` untuk menambahkan `?utm_source=breaking_...` |
+| `SIMULATE_UTM` | `false` | `true` untuk rotasi query tracking (`utm_source`, `fbclid`, `gclid`) guna menguji cache-key stripping |
+| `SIMULATE_RSC` | `false` | `true` untuk mengirim header Next.js App Router (`rsc: 1`, `next-router-prefetch: 1`) |
 | `BYPASS_CACHE` | `false` | `true` untuk menambahkan `?cb=...` guna mem-bypass CloudFront |
 | `REPORT_FILE` | `reports-load-YYYYMMDD-HHmmss.log` | Nama/path file output log laporan |

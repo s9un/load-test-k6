@@ -17,11 +17,12 @@ function Read-Default($prompt, $defaultVal) {
   return $inputVal.Trim()
 }
 
-function Add-SimulationArgs($argList, $defUa = "default", $defUtm = "false", $defBypass = "false") {
+function Add-SimulationArgs($argList, $defUa = "default", $defUtm = "false", $defBypass = "false", $defRsc = "false") {
   $ua     = Read-Default "UA_MODE (default/desktop/mobile/mix)" $defUa
   $utm    = Read-Default "SIMULATE_UTM (true/false)" $defUtm
   $bypass = Read-Default "BYPASS_CACHE (true/false)" $defBypass
-  return $argList + @("-e", "UA_MODE=$ua", "-e", "SIMULATE_UTM=$utm", "-e", "BYPASS_CACHE=$bypass")
+  $rsc    = Read-Default "SIMULATE_RSC (true/false - Next.js App Router)" $defRsc
+  return $argList + @("-e", "UA_MODE=$ua", "-e", "SIMULATE_UTM=$utm", "-e", "BYPASS_CACHE=$bypass", "-e", "SIMULATE_RSC=$rsc")
 }
 
 while ($true) {
@@ -79,11 +80,12 @@ while ($true) {
       $args = Add-SimulationArgs $args
     }
     "4" {
-      $file  = Read-Default "URL_FILE" "./url.env"
-      $iter  = Read-Default "ITERATIONS" "1"
-      $delay = Read-Default "DELAY antar VU (misal 0s atau 1s)" "0s"
-      $to    = Read-Default "TIMEOUT" "60s"
-      $args += @("-e", "MODE=multi", "-e", "URL_FILE=$file", "-e", "ITERATIONS=$iter", "-e", "DELAY=$delay", "-e", "TIMEOUT=$to")
+      $file   = Read-Default "URL_FILE" "./url.env"
+      $iter   = Read-Default "ITERATIONS" "1"
+      $shared = Read-Default "SHARED_VUS (0 = 1 VU per URL, >0 = worker pool shared-iterations)" "0"
+      $delay  = Read-Default "DELAY antar VU (misal 0s atau 1s)" "0s"
+      $to     = Read-Default "TIMEOUT" "60s"
+      $args += @("-e", "MODE=multi", "-e", "URL_FILE=$file", "-e", "ITERATIONS=$iter", "-e", "SHARED_VUS=$shared", "-e", "DELAY=$delay", "-e", "TIMEOUT=$to")
       $args = Add-SimulationArgs $args
     }
     "5" {
